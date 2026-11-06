@@ -622,7 +622,15 @@ mirror_doca_driver() {
   echo "  target:  $target"
   echo "=================================================="
 
-  if ! podman pull "$src"; then
+  # The IBS tags end in the target CPU arch. The relay host is often x86_64 while the
+  # node is arm64, and podman refuses an image whose arch it was not asked for.
+  local platform=()
+  case "$src" in
+    *-amd64) platform=(--platform=linux/amd64) ;;
+    *-arm64) platform=(--platform=linux/arm64) ;;
+  esac
+
+  if ! podman pull "${platform[@]}" "$src"; then
     echo "Error: Failed to pull prebuilt DOCA driver image $src"
     exit 1
   fi

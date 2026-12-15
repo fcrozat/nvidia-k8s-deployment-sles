@@ -129,6 +129,15 @@ USE_PRECOMPILED="${USE_PRECOMPILED:-${!use_precompiled_var:-false}}"
 GPU_OPERATOR_BRANCH="${GPU_OPERATOR_BRANCH:-}" # Optional override for GPU operator branch
 GPU_OPERATOR_IMAGE="${GPU_OPERATOR_IMAGE:-}"   # Optional override for GPU operator image
 
+# SSH tunneling settings (for clusters behind bastions/gateways)
+tunnel_var="USE_SSH_TUNNEL_${TARGET_KEY}"
+USE_SSH_TUNNEL="${USE_SSH_TUNNEL:-${!tunnel_var:-false}}"
+if [[ "$TARGET_HOST" == *"launchpad.nvidia.com"* ]]; then
+  USE_SSH_TUNNEL="true"
+fi
+k8s_port_var="LOCAL_K8S_PORT_${TARGET_KEY}"
+LOCAL_K8S_PORT="${LOCAL_K8S_PORT:-${!k8s_port_var:-6443}}"
+
 # Handle private Helm registry settings
 USE_HELM_PRIVATE_REGISTRY="${USE_HELM_PRIVATE_REGISTRY:-${!helm_priv_reg_var:-false}}"
 # HELM_PRIVATE_URL and NGC_API_KEY are global (from environment or config.sh)
@@ -413,14 +422,48 @@ if ! ssh $TARGET_USER@$TARGET_HOST "sudo cat $REMOTE_KUBECONFIG" >$KUBECONFIG_PA
   echo "Failed to fetch kubeconfig from remote host."
   exit 1
 fi
-sed -i "s/127.0.0.1/$TARGET_HOST/g" $KUBECONFIG_PATH
+
+if [ "$USE_SSH_TUNNEL" == "true" ]; then
+  # If local port 6443 is in use by something else, pick a different port unless specified
+  if [ -z "$LOCAL_K8S_PORT" ] || [ "$LOCAL_K8S_PORT" == "6443" ]; then
+    LOCAL_K8S_PORT="6443"
+    if (exec 3<>/dev/tcp/127.0.0.1/6443) 2>/dev/null; then
+      if ! kubectl --kubeconfig="$KUBECONFIG_PATH" get nodes >/dev/null 2>&1; then
+        LOCAL_K8S_PORT="16443"
+      fi
+    fi
+  fi
+
+  if [ "$LOCAL_K8S_PORT" != "6443" ]; then
+    sed -i "s/127.0.0.1:6443/127.0.0.1:$LOCAL_K8S_PORT/g" "$KUBECONFIG_PATH"
+  fi
+
+  # Start SSH tunnel if not already listening
+  if ! (exec 3<>/dev/tcp/127.0.0.1/"$LOCAL_K8S_PORT") 2>/dev/null; then
+    echo "Starting SSH tunnel on local port $LOCAL_K8S_PORT to remote Kubernetes API..."
+    if [[ "$TARGET_USER" == *"@"* ]]; then
+      ssh -f -N -L "${LOCAL_K8S_PORT}:127.0.0.1:6443" -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -l "$TARGET_USER" "$TARGET_HOST"
+    elif [ -n "$TARGET_USER" ]; then
+      ssh -f -N -L "${LOCAL_K8S_PORT}:127.0.0.1:6443" -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 "$TARGET_USER@$TARGET_HOST"
+    else
+      ssh -f -N -L "${LOCAL_K8S_PORT}:127.0.0.1:6443" -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 "$TARGET_HOST"
+    fi
+  else
+    echo "SSH tunnel already active on local port $LOCAL_K8S_PORT."
+  fi
+  K8S_ENDPOINT="127.0.0.1:$LOCAL_K8S_PORT"
+else
+  sed -i "s/127.0.0.1/$TARGET_HOST/g" "$KUBECONFIG_PATH"
+  K8S_ENDPOINT="$TARGET_HOST:6443"
+fi
+
 # Configure insecure-skip-tls-verify since the hostname won't match the cert
 sed -i 's/certificate-authority-data:.*/insecure-skip-tls-verify: true/g' $KUBECONFIG_PATH
 export KUBECONFIG=$KUBECONFIG_PATH
 echo "Kubeconfig saved to $KUBECONFIG"
 
 # Wait for the Kubernetes API to become reachable locally
-echo "Waiting for Kubernetes API to be reachable at https://$TARGET_HOST:6443..."
+echo "Waiting for Kubernetes API to be reachable at https://$K8S_ENDPOINT..."
 api_ready=false
 for _i in {1..30}; do
   if kubectl get nodes >/dev/null 2>&1; then
@@ -433,13 +476,73 @@ done
 echo ""
 
 if [ "$api_ready" != "true" ]; then
-  echo "Error: Kubernetes API at https://$TARGET_HOST:6443 is not reachable."
+  echo "Error: Kubernetes API at https://$K8S_ENDPOINT is not reachable."
   echo "Check if a firewall is blocking port 6443 on $TARGET_HOST, or check service status: ssh $TARGET_USER@$TARGET_HOST 'sudo systemctl status $SERVICE_NAME'"
   exit 1
 fi
 
+show_post_deployment_info() {
+  local title="${1:-Deployment completed successfully!}"
+  local ssh_target=""
+  if [[ "$TARGET_USER" == *"@"* ]]; then
+    ssh_target="-l '$TARGET_USER' $TARGET_HOST"
+  elif [ -n "$TARGET_USER" ]; then
+    ssh_target="$TARGET_USER@$TARGET_HOST"
+  else
+    ssh_target="$TARGET_HOST"
+  fi
+
+  local ssh_tunnel_cmd="ssh -f -N -L ${LOCAL_K8S_PORT}:127.0.0.1:6443 -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 $ssh_target"
+
+  echo ""
+  echo "==============================================================================="
+  echo "$title"
+  echo "==============================================================================="
+  echo ""
+  echo "Kubeconfig location:"
+  echo "  $KUBECONFIG_PATH"
+  echo ""
+
+  if [ "$USE_SSH_TUNNEL" == "true" ]; then
+    echo "Kubernetes API SSH Tunnel:"
+    echo "  The cluster API server is reached via an SSH tunnel on local port $LOCAL_K8S_PORT."
+    echo "  (An SSH tunnel was started in the background during deployment)"
+    echo ""
+    echo "  If the tunnel is closed or you open a new terminal session, reconnect with:"
+    echo "    $ssh_tunnel_cmd"
+    echo ""
+  fi
+
+  echo "To use kubectl with this cluster:"
+  echo "  export KUBECONFIG=\"$KUBECONFIG_PATH\""
+  echo "  kubectl get nodes"
+  echo ""
+  echo "  # Or directly without exporting KUBECONFIG:"
+  echo "  kubectl --kubeconfig=\"$KUBECONFIG_PATH\" get nodes"
+  echo ""
+
+  if [ "$K3S_ONLY" != "true" ] && [ "$RKE2_ONLY" != "true" ] && [ "$NETWORK_OPERATOR_ONLY" != "true" ]; then
+    echo "To monitor GPU Operator pods:"
+    echo "  kubectl get pods -n ${NAMESPACE:-gpu-operator} -w"
+    echo ""
+    echo "To verify GPU workload execution:"
+    echo "  kubectl apply -f cuda-test.yaml"
+    echo "  kubectl logs -f gpu-pod"
+    echo ""
+  fi
+
+  if [ "$DEPLOY_NETWORK_OPERATOR" == "true" ] || [ "$NETWORK_OPERATOR_ONLY" == "true" ]; then
+    echo "To monitor Network Operator pods:"
+    echo "  kubectl get pods -n ${NETWORK_OPERATOR_NAMESPACE:-nvidia-network-operator} -w"
+    echo "  kubectl get nicclusterpolicy"
+    echo ""
+  fi
+  echo "==============================================================================="
+  echo ""
+}
+
 if [ "$K3S_ONLY" == "true" ] || [ "$RKE2_ONLY" == "true" ]; then
-  echo "$K8S_DISTRO setup complete. Stopping here."
+  show_post_deployment_info "$K8S_DISTRO setup complete!"
   exit 0
 fi
 
@@ -755,7 +858,7 @@ if [ "$NETWORK_OPERATOR_ONLY" == "true" ]; then
     mirror_doca_driver
   fi
   deploy_network_operator
-  echo "Deployment of Network Operator completed successfully."
+  show_post_deployment_info "Network Operator deployment completed successfully!"
   exit 0
 fi
 
@@ -813,6 +916,8 @@ if [ "$USE_PREBUILT_CONTAINER" != "false" ]; then
       DEFAULT_INTERNAL_REGISTRY="$INTERNAL_DRIVER_REGISTRY_15SP6"
     elif [[ "$SLES" == "15.7" ]]; then
       DEFAULT_INTERNAL_REGISTRY="$INTERNAL_DRIVER_REGISTRY_15SP7"
+    elif [[ "$SLES" == "16.1"* ]]; then
+      DEFAULT_INTERNAL_REGISTRY="${INTERNAL_DRIVER_REGISTRY_16_1:-$INTERNAL_DRIVER_REGISTRY_16}"
     else
       DEFAULT_INTERNAL_REGISTRY="$INTERNAL_DRIVER_REGISTRY_16"
     fi
@@ -1027,6 +1132,7 @@ PY
     # Ensure host Zypp repositories and credentials are accessible during container build
     BUILD_MOUNTS=()
     sudo mkdir -p /etc/containers
+    sudo chmod a+r /etc/zypp/credentials.d/* 2>/dev/null || true
     for p in /etc/SUSEConnect /etc/zypp/credentials.d /etc/zypp/repos.d /etc/zypp/services.d; do
       if [ -e "$p" ]; then
         grep -q "^$p:$p" /etc/containers/mounts.conf 2>/dev/null || echo "$p:$p" | sudo tee -a /etc/containers/mounts.conf >/dev/null
@@ -1037,6 +1143,7 @@ PY
     # Ensure zypper auto-imports GPG keys and remove OBS-internal signing dependency if not present
     sed -i 's/zypper -n install/zypper -n --gpg-auto-import-keys install/g' "$DOCKERFILE"
     sed -i 's/pesign-obs-integration //g' "$DOCKERFILE"
+    sed -i 's|zypper -n --gpg-auto-import-keys install|rm -f /usr/lib/zypp/plugins/services/container-suseconnect-zypp; zypper -n --gpg-auto-import-keys install|g' "$DOCKERFILE"
 
     # Download required RPM packages referenced in #!RemoteAssetUrl comments
     echo "Downloading required RPM packages for $DOCKERFILE ..."
@@ -1586,3 +1693,5 @@ if [ "$DEPLOY_NETWORK_OPERATOR" == "true" ]; then
   fi
   deploy_network_operator
 fi
+
+show_post_deployment_info "Deployment completed successfully!"

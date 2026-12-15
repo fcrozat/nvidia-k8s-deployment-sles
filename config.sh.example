@@ -35,6 +35,14 @@ NEEDS_MIRROR_16_1="true"
 # USER_vera72="root"
 # K8S_DISTRO_vera72="k3s"
 # NEEDS_MIRROR_vera72="false"
+#
+# Target behind firewall or SSH tunnel / bastion:
+# HOST_bastion=""          # e.g. "remote-cluster.example.com"
+# USER_bastion=""          # e.g. "admin" or "user@tenant"
+# K8S_DISTRO_bastion="k3s"
+# NEEDS_MIRROR_bastion="true"
+# USE_SSH_TUNNEL_bastion="true"
+# USE_PREBUILT_CONTAINER_bastion="false"
 
 # Default target when TARGET_OS is not set
 DEFAULT_TARGET="15_7"
@@ -47,6 +55,7 @@ INTERNAL_REGISTRY=""      # e.g. "registry.example.com"
 INTERNAL_DRIVER_REGISTRY_15SP6=""  # e.g. "registry.example.com/nvidia/containerfile_15sp6/nvidia"
 INTERNAL_DRIVER_REGISTRY_15SP7=""  # e.g. "registry.example.com/nvidia/containerfile_15sp7/nvidia"
 INTERNAL_DRIVER_REGISTRY_16=""     # e.g. "registry.example.com/nvidia/containerfile_16/nvidia"
+INTERNAL_DRIVER_REGISTRY_16_1=""   # e.g. "registry.example.com/nvidia/containerfile_16_1/nvidia"
 
 # Driver container build repository
 # DRIVER_CONTAINER_REPO="https://github.com/SUSE/BCI-dockerfile-generator.git"

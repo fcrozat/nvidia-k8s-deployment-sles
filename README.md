@@ -1,6 +1,6 @@
 # NVIDIA GPU & Network Operator Deployment
 
-This repository provides a streamlined way to deploy the NVIDIA GPU Operator and NVIDIA Network Operator on a remote Kubernetes cluster (K3s or RKE2) running on SUSE Linux Enterprise Server (SLES). It supports multiple target environments (cloud instances, on-premises hardware, etc.) via a flexible per-target configuration.
+This repository provides a streamlined way to deploy the NVIDIA GPU Operator and NVIDIA Network Operator on a remote Kubernetes cluster (K3s or RKE2) running on SUSE Linux Enterprise Server (SLES). It supports multiple target environments (cloud instances, on-premises hardware, etc.) via a flexible per-target configuration. Deployments can be launched interactively via `wizard-deploy.sh` or automated with `deploy.sh`.
 
 ## Overview
 
@@ -53,6 +53,8 @@ These environment variables can override config.sh values or control script beha
 | `TARGET_HOST` | `HOST_<target>` from config.sh | Override the hostname or IP of the remote machine. |
 | `TARGET_USER` | `USER_<target>` from config.sh | Override the SSH user. |
 | `K8S_DISTRO` | `K8S_DISTRO_<target>` from config.sh | Override the Kubernetes distribution. |
+| `USE_SSH_TUNNEL` | _auto-detected_ | If `true` (overridable with `USE_SSH_TUNNEL_<TARGET>`), establishes an SSH tunnel for the Kubernetes API (port 6443) locally. Useful for firewalled targets or bastions where remote port 6443 is blocked. |
+| `LOCAL_K8S_PORT` | `6443` | Local port used for the SSH tunnel when `USE_SSH_TUNNEL=true` (overridable with `LOCAL_K8S_PORT_<TARGET>`). |
 | `RKE2_NO_RPM` | `false` | If `true`, installs RKE2 from the tarball (`INSTALL_RKE2_METHOD=tar`) instead of the RPM package. Useful when RKE2 RPMs are not available for the target OS (e.g. SLES 16). |
 | `NEEDS_MIRROR` | `NEEDS_MIRROR_<target>` from config.sh | Override the mirroring behavior (`true` or `false`). |
 | `DEPLOY_LOG` | `deploy-sles<VERSION>.log` | Path to the log file for the deployment output (auto-named with OS version). |
@@ -86,6 +88,73 @@ These environment variables can override config.sh values or control script beha
 | `DOCA_DRIVER_PREBUILT_IMAGE` | _empty_ | Full reference to a prebuilt DOCA driver container (e.g. `registry.suse.de/.../doca-driver:<tag>`). With `--network-operator-only` and no `--build-doca-driver`, the image is pulled locally, relayed through the node and pushed to the in-cluster registry instead of being built (the full deploy path only builds). Requires `podman login` on the source registry. Overridable per target with `DOCA_DRIVER_PREBUILT_IMAGE_<TARGET>`. |
 
 ## Usage
+
+### Interactive Deployment Wizard (`wizard-deploy.sh`)
+
+The repository includes an interactive wizard (`wizard-deploy.sh`) that guides you step-by-step through configuring `config.sh`, validating local and remote requirements, detecting hardware capabilities, and launching `deploy.sh`.
+
+#### Usage Syntax
+
+```bash
+# Launch interactive wizard (scans targets in config.sh or helps configure a new one)
+./wizard-deploy.sh
+
+# Pre-select a target environment (e.g. 16.1, 16.0, 15.7, vera72, onprem)
+./wizard-deploy.sh 16.1
+
+# Pre-select target and pass deploy.sh flags directly
+./wizard-deploy.sh 16.1 --network-operator
+./wizard-deploy.sh 16.1 --k3s-only
+./wizard-deploy.sh vera72 --network-operator --build-doca-driver
+
+# Show wizard help
+./wizard-deploy.sh --help
+```
+
+#### What the Wizard Does (6 Guided Stages)
+
+1. **Stage 1 · Local Tooling & Prerequisites**
+   - Verifies local tools (`kubectl`, `helm`, `ssh`, and optional `podman`).
+   - If any required tool is missing, provides documentation links and pauses so you can install them in another terminal before continuing.
+
+2. **Stage 2 · Target Host & Cluster Configuration**
+   - Scans existing configured targets from `config.sh` and lets you pick one or define a new one.
+   - Prompts for remote host address (`HOST_<target>`), SSH username (`USER_<target>`, e.g. `root` for baremetal or `ec2-user` for cloud instances), and Kubernetes distribution (`K8S_DISTRO_<target>`, `k3s` or `rke2`).
+   - **Kubernetes API SSH Tunneling**: Configures `USE_SSH_TUNNEL_<target>`. Auto-suggested for firewalled targets or bastion gateways where port 6443 is blocked. Detects local port conflicts on `6443` and defaults to an alternative port (e.g. `16443`) if needed.
+   - **Image Mirroring**: Configures `NEEDS_MIRROR_<target>` if the target cannot reach the internal registry directly.
+   - Persists all settings into `config.sh` in place, preserving existing variable references and file layout.
+
+3. **Stage 3 · Remote Host Connectivity & Hardware Probing**
+   - Validates non-interactive SSH authentication and passwordless `sudo` privileges on the target node.
+   - Automatically inspects and displays:
+     - Remote operating system release and kernel version.
+     - Architecture and **kernel page size** (detects 64KB page size systems such as Grace Hopper / HGX GB200).
+     - Connected **NVIDIA GPUs** via `lspci` (e.g. HGX GB200, H100, L40S).
+     - Connected **Mellanox ConnectX / BlueField network devices** via `lspci`.
+
+4. **Stage 4 · Workload & Driver Selection**
+   - Prompts for the deployment mode:
+     - `1) Full`: Kubernetes cluster + NVIDIA GPU Operator (default).
+     - `2) Kubernetes only`: Installs K3s or RKE2 only (`--k3s-only` or `--rke2-only`), skipping operator deployment.
+     - `3) GPU + Network Operator`: Deploys both operators (recommended automatically if Mellanox NICs are detected).
+     - `4) Network Operator only`: Skips GPU Operator and deploys NVIDIA Network Operator (`--network-operator-only`).
+   - Configures driver container source (`production` for official SUSE-signed images, `true` for internal registry, or `false` to build on the node, recommended for SLES 16.1).
+   - Configures driver version (defaulting to `615.71.09` on SLES 16.1, `595.91.07` on earlier versions) and precompiled driver settings.
+   - For Network Operator modes, prompts whether to compile DOCA drivers on-target (`--build-doca-driver`), specify a prebuilt DOCA image, or set a custom `NicClusterPolicy` manifest.
+
+5. **Stage 5 · Registries & NGC Credentials**
+   - Optionally configures private Helm registry authentication and prompts securely for an NGC API key (offering to open the NGC portal in your browser).
+   - Configures internal registry endpoints (`INTERNAL_REGISTRY`, `INTERNAL_DRIVER_REGISTRY_16_1`).
+
+6. **Stage 6 · Review & Launch Deployment**
+   - Displays a comprehensive summary of target host parameters, detected hardware, SSH tunnel status, and the final `deploy.sh` command.
+   - Prompts for confirmation before executing. If declined, all settings remain saved in `config.sh` and the exact manual command is printed so you can run it later.
+
+---
+
+### Manual Deployment Workflow
+
+If you prefer to configure and run the deployment manually without the interactive wizard, follow these steps:
 
 ### 1. Create your configuration file
 
@@ -148,16 +217,46 @@ This will force the respective `K8S_DISTRO`, install/start the cluster on the ta
 
 ### 3. Verify the installation
 
+#### Configure local kubectl access
+
+The deployment script saves the cluster kubeconfig in the current working directory as `<distro>-sles<version>.yaml` (for example, `k3s-sles16.1.yaml`).
+
+Set your `KUBECONFIG` environment variable:
+
+```bash
+export KUBECONFIG=$PWD/k3s-sles16.1.yaml
+kubectl get nodes
+
+# Or pass --kubeconfig with each command without exporting:
+# kubectl --kubeconfig=$PWD/k3s-sles16.1.yaml get nodes
+```
+
+#### Kubernetes API SSH Tunnel (when required)
+
+When deploying to hosts behind a firewall, bastion, or gateway where port 6443 is not directly accessible, `USE_SSH_TUNNEL=true` directs `kubectl` to `127.0.0.1:<LOCAL_K8S_PORT>` (default `6443`, or fallback `16443`).
+
+The deployment script automatically establishes a background SSH tunnel during deployment. If the tunnel terminates, your machine reboots, or you connect from a new terminal session, re-establish the tunnel with:
+
+```bash
+# General syntax:
+ssh -f -N -L <LOCAL_K8S_PORT>:127.0.0.1:6443 -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 <USER>@<HOST>
+
+# Example when username contains @ or special characters (using -l):
+ssh -f -N -L 6443:127.0.0.1:6443 -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -l 'remote-user' remote-host.example.com
+```
+
+#### Monitor operator pods
+
 Wait for the GPU Operator pods to be ready:
 
 ```bash
-kubectl get pods -n gpu-operator
+kubectl get pods -n gpu-operator -w
 ```
 
 If Network Operator was deployed:
 
 ```bash
-kubectl get pods -n nvidia-network-operator
+kubectl get pods -n nvidia-network-operator -w
 kubectl get nicclusterpolicy
 ```
 
@@ -184,6 +283,7 @@ TARGET_OS=16.0 NVIDIA_DRIVER_VERSION=580.126.09 ./upgrade.sh
 
 ## Files
 
+* `wizard-deploy.sh`: Interactive step-by-step wizard to configure and launch deployment.
 * `config.sh.example`: Template for private configuration (hosts, registries, mirroring). Copy to `config.sh`.
 * `deploy.sh`: The main deployment orchestration script.
 * `upgrade.sh`: Script to mirror a specific NVIDIA driver version and patch the ClusterPolicy.

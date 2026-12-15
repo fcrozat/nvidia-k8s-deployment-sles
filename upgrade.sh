@@ -30,6 +30,15 @@ use_prebuilt_var="USE_PREBUILT_CONTAINER_${TARGET_KEY}"
 USE_PREBUILT_CONTAINER="${USE_PREBUILT_CONTAINER:-${!use_prebuilt_var:-production}}"
 USE_PRECOMPILED="${USE_PRECOMPILED:-false}"
 
+# SSH tunneling settings (for clusters behind bastions/gateways)
+tunnel_var="USE_SSH_TUNNEL_${TARGET_KEY}"
+USE_SSH_TUNNEL="${USE_SSH_TUNNEL:-${!tunnel_var:-false}}"
+if [[ "$TARGET_HOST" == *"launchpad.nvidia.com"* ]]; then
+  USE_SSH_TUNNEL="true"
+fi
+k8s_port_var="LOCAL_K8S_PORT_${TARGET_KEY}"
+LOCAL_K8S_PORT="${LOCAL_K8S_PORT:-${!k8s_port_var:-6443}}"
+
 if [ -z "$NVIDIA_DRIVER_VERSION" ]; then
     echo "Error: NVIDIA_DRIVER_VERSION environment variable must be set."
     echo "Example: NVIDIA_DRIVER_VERSION=580.126.09 ./upgrade.sh"
@@ -46,6 +55,19 @@ if [ ! -f "$KUBECONFIG_PATH" ]; then
     exit 1
 fi
 export KUBECONFIG=$KUBECONFIG_PATH
+
+if [ "$USE_SSH_TUNNEL" == "true" ]; then
+  if ! (exec 3<>/dev/tcp/127.0.0.1/"$LOCAL_K8S_PORT") 2>/dev/null; then
+    echo "Starting SSH tunnel on local port $LOCAL_K8S_PORT to remote Kubernetes API..."
+    if [[ "$TARGET_USER" == *"@"* ]]; then
+      ssh -f -N -L "${LOCAL_K8S_PORT}:127.0.0.1:6443" -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -l "$TARGET_USER" "$TARGET_HOST"
+    elif [ -n "$TARGET_USER" ]; then
+      ssh -f -N -L "${LOCAL_K8S_PORT}:127.0.0.1:6443" -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 "$TARGET_USER@$TARGET_HOST"
+    else
+      ssh -f -N -L "${LOCAL_K8S_PORT}:127.0.0.1:6443" -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 "$TARGET_HOST"
+    fi
+  fi
+fi
 
 # Discover Registry IP
 REGISTRY_IP=$(kubectl -n local-registry get service docker-registry -o jsonpath='{.spec.clusterIP}')
@@ -87,7 +109,11 @@ else
             DRIVER_REPOSITORY="registry.suse.com/third-party/nvidia"
         elif [ -z "$DRIVER_REPOSITORY" ]; then
              # Default to a known stable path if not provided
-            DRIVER_REPOSITORY="$DEFAULT_UPGRADE_DRIVER_REPOSITORY"
+            if [[ "$SLES" == "16.1"* && -n "$INTERNAL_DRIVER_REGISTRY_16_1" ]]; then
+                DRIVER_REPOSITORY="$INTERNAL_DRIVER_REGISTRY_16_1"
+            else
+                DRIVER_REPOSITORY="$DEFAULT_UPGRADE_DRIVER_REPOSITORY"
+            fi
         fi
         
         SOURCE_IMAGE="${DRIVER_REPOSITORY}/driver:${FINAL_REGISTRY_TAG}"
@@ -127,4 +153,24 @@ else
     -p="[{\"op\": \"replace\", \"path\": \"/spec/driver/version\", \"value\":\"$HELM_DRIVER_VERSION\"}]"
 fi
 
-echo "Upgrade triggered. Monitor pods with: kubectl get pods -n gpu-operator -w"
+echo ""
+echo "Upgrade triggered."
+if [ "$USE_SSH_TUNNEL" == "true" ]; then
+  ssh_target=""
+  if [[ "$TARGET_USER" == *"@"* ]]; then
+    ssh_target="-l '$TARGET_USER' $TARGET_HOST"
+  elif [ -n "$TARGET_USER" ]; then
+    ssh_target="$TARGET_USER@$TARGET_HOST"
+  else
+    ssh_target="$TARGET_HOST"
+  fi
+  echo ""
+  echo "Kubernetes API SSH Tunnel:"
+  echo "  The cluster API server is reached via an SSH tunnel on local port $LOCAL_K8S_PORT."
+  echo "  If the tunnel is closed or you open a new terminal session, reconnect with:"
+  echo "    ssh -f -N -L ${LOCAL_K8S_PORT}:127.0.0.1:6443 -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 $ssh_target"
+fi
+echo ""
+echo "To monitor pods:"
+echo "  export KUBECONFIG=\"$KUBECONFIG_PATH\""
+echo "  kubectl get pods -n gpu-operator -w"

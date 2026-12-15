@@ -4,8 +4,22 @@ metadata:
   name: nic-cluster-policy
 spec:
   ofedDriver:
-    # When using the in-cluster registry with precompiled doca-driver:
-    # repository: <REGISTRY_IP>:5000/nvidia
+    # Precompiled DOCA-OFED driver container configuration:
+    # Following NVIDIA documentation:
+    # https://docs.nvidia.com/networking/display/kubernetes2610/advanced/doca-drivers.html
+    #
+    # When forcePrecompiled: true, the Network Operator dynamically resolves the image tag as:
+    #   <repository>/<image>:<version>-<kernel_ver>-<os>-<arch>
+    # E.g. doca3.5.0-26.07-0.7.7.0-0-6.12.0-160100.1-nvidia64kb-sles16.1-arm64
+    # Therefore, 'version' MUST be set to the base prefix: doca<doca_ver>-<driver_ver>-<container_ver>
+    #
+    # Repository options:
+    # - Production (registry.suse.com):   repository: registry.suse.com/third-party/nvidia
+    # - Development (registry.suse.de):   repository: registry.suse.de/... (mirrored to <REGISTRY_IP>:5000/nvidia)
+    # - In-cluster mirror / local build:  repository: <REGISTRY_IP>:5000/nvidia
+    #
+    # Example for precompiled DOCA driver on SLES:
+    # repository: registry.suse.com/third-party/nvidia # or <REGISTRY_IP>:5000/nvidia
     # image: doca-driver
     # version: doca3.5.0-26.07-0.7.7.0-0
     # forcePrecompiled: true

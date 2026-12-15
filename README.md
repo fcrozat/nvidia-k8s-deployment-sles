@@ -78,14 +78,20 @@ These environment variables can override config.sh values or control script beha
 | `NETWORK_OPERATOR_VERSION` | `v26.7.0` | Version of the `nvidia/network-operator` Helm chart to install. |
 | `NETWORK_OPERATOR_NAMESPACE` | `nvidia-network-operator` | Namespace for Network Operator (automatically labeled with privileged Pod Security Admission). |
 | `NIC_CLUSTER_POLICY_FILE` | _empty_ | Optional path to a `NicClusterPolicy` YAML manifest to apply after deploying Network Operator (see `nic-cluster-policy.yaml.example`). |
-| `BUILD_DOCA_DRIVER` | `false` | If `true` (or CLI flag `--build-doca-driver`), builds the precompiled DOCA-OFED driver container using `doca-driver-build` and pushes it to the in-cluster registry. Overridable per target with `BUILD_DOCA_DRIVER_<TARGET>`. |
+| `APPLY_NIC_CLUSTER_POLICY` | `false` | If `true` (or CLI flag `--apply-nic-cluster-policy`), automatically generates and applies `NicClusterPolicy` configured with the resolved DOCA driver repository, image, and precompiled settings. |
+| `USE_PRECOMPILED_DOCA_DRIVER` | `true` | If `true` (or CLI flag `--precompiled-doca-driver`), configures Network Operator to use precompiled DOCA-OFED driver containers (`forcePrecompiled: true` in `NicClusterPolicy`). See [NVIDIA DOCA driver docs](https://docs.nvidia.com/networking/display/kubernetes2610/advanced/doca-drivers.html). |
+| `DOCA_USE_PREBUILT_CONTAINER` | `production` | Source of precompiled DOCA driver container: `production` (`registry.suse.com`), `development` / `true` (`registry.suse.de` in a configurable registry path), or `false` (build on node via `doca-driver-build`). |
+| `DOCA_DRIVER_REPOSITORY` | _auto-detected_ | Direct override for the DOCA driver container repository (e.g. `registry.suse.com/third-party/nvidia` or custom path). |
+| `INTERNAL_DOCA_DRIVER_REGISTRY` | _empty_ | Base internal development registry path on `registry.suse.de` (e.g. `registry.suse.de/nvidia/containerfile_doca/nvidia`). Also supports per-version overrides `INTERNAL_DOCA_DRIVER_REGISTRY_16_1`, `INTERNAL_DOCA_DRIVER_REGISTRY_16`, `INTERNAL_DOCA_DRIVER_REGISTRY_15SP7`, `INTERNAL_DOCA_DRIVER_REGISTRY_15SP6`. |
+| `BUILD_DOCA_DRIVER` | `false` | If `true` (or CLI flag `--build-doca-driver`), builds the precompiled DOCA-OFED driver container on target using `doca-driver-build` and pushes it to the in-cluster registry. Overridable per target with `BUILD_DOCA_DRIVER_<TARGET>`. |
 | `DOCA_VERSION` | `3.5.0` | Version of DOCA sources to download (used with `BUILD_DOCA_DRIVER=true`). |
 | `DOCA_OFED_VERSION` | `26.07-0.7.7.0` | Version of MLNX_OFED sources (used with `BUILD_DOCA_DRIVER=true`). |
 | `DOCA_CONTAINER_VER` | `0` | Container version suffix for the DOCA driver image tag. |
+| `DOCA_VERSION_PREFIX` | _auto-derived_ | Base version prefix for `NicClusterPolicy` (`doca<doca_ver>-<driver_ver>-<container_ver>`, e.g. `doca3.5.0-26.07-0.7.7.0-0`). |
 | `DOCA_DRIVER_REPO` | `https://github.com/fcrozat/doca-driver-build.git` | Git repository for DOCA driver container builds. |
 | `DOCA_DRIVER_BRANCH` | `SLES16` | Git branch for DOCA driver container builds (supports SLES 16.0 and SLES 16.1 multi-flavor kernels). |
-| `DOCA_DRIVER_IMAGE` | `doca-driver` | Name of the DOCA driver image pushed to the in-cluster registry. |
-| `DOCA_DRIVER_PREBUILT_IMAGE` | _empty_ | Full reference to a prebuilt DOCA driver container (e.g. `registry.suse.de/.../doca-driver:<tag>`). With `--network-operator-only` and no `--build-doca-driver`, the image is pulled locally, relayed through the node and pushed to the in-cluster registry instead of being built (the full deploy path only builds). Requires `podman login` on the source registry. Overridable per target with `DOCA_DRIVER_PREBUILT_IMAGE_<TARGET>`. |
+| `DOCA_DRIVER_IMAGE` | `doca-driver` | Name of the DOCA driver image. |
+| `DOCA_DRIVER_PREBUILT_IMAGE` | _empty_ | Full reference to an explicit prebuilt DOCA driver container (e.g. `registry.suse.de/.../doca-driver:<tag>`). Mirrored via the local system into the in-cluster registry. Overridable per target with `DOCA_DRIVER_PREBUILT_IMAGE_<TARGET>`. |
 
 ## Usage
 
@@ -140,7 +146,7 @@ The repository includes an interactive wizard (`wizard-deploy.sh`) that guides y
      - `4) Network Operator only`: Skips GPU Operator and deploys NVIDIA Network Operator (`--network-operator-only`).
    - Configures driver container source (`production` for official SUSE-signed images, `true` for internal registry, or `false` to build on the node, recommended for SLES 16.1).
    - Configures driver version (defaulting to `615.71.09` on SLES 16.1, `595.91.07` on earlier versions) and precompiled driver settings.
-   - For Network Operator modes, prompts whether to compile DOCA drivers on-target (`--build-doca-driver`), specify a prebuilt DOCA image, or set a custom `NicClusterPolicy` manifest.
+   - For Network Operator modes, prompts whether to use precompiled DOCA-OFED driver containers, select the driver source (`production` on `registry.suse.com`, `development` on `registry.suse.de`, or target build via `doca-driver-build`), and optionally generate and apply `NicClusterPolicy`.
 
 5. **Stage 5 · Registries & NGC Credentials**
    - Optionally configures private Helm registry authentication and prompts securely for an NGC API key (offering to open the NGC portal in your browser).
@@ -192,16 +198,56 @@ TARGET_OS=vera72 ./deploy.sh
 
 #### Deploying with NVIDIA Network Operator and DOCA Driver
 
-```bash
-# Deploy GPU Operator and Network Operator together
-TARGET_OS="vera72" ./deploy.sh --network-operator
+Following [NVIDIA Network Operator Precompiled DOCA-OFED Documentation](https://docs.nvidia.com/networking/display/kubernetes2610/advanced/doca-drivers.html#precompiled-container-build-instructions-for-nvidia-doca-ofed-driver-container), precompiled DOCA-OFED driver containers allow deploying Network Operator on SLES nodes without needing compiler toolchains or `kernel-default-devel` headers on worker nodes at runtime.
 
-# Deploy Network Operator and build/push precompiled DOCA driver container
-TARGET_OS="vera72" ./deploy.sh --network-operator --build-doca-driver
-
-# Deploy only the Network Operator and build/push DOCA driver container
-TARGET_OS="vera72" ./deploy.sh --network-operator-only --build-doca-driver
+When `forcePrecompiled: true` is configured in `NicClusterPolicy`, the Network Operator dynamically resolves driver container images matching the node's kernel and OS using the tag pattern:
+```text
+<repository>/<image>:doca<doca_ver>-<driver_ver>-<container_ver>-<kernel_ver>-<os>-<arch>
+# Example on SLES 16.1 (arm64):
+registry.suse.com/third-party/nvidia/doca-driver:doca3.5.0-26.07-0.7.7.0-0-6.12.0-160100.1-nvidia64kb-sles16.1-arm64
 ```
+
+Precompiled driver containers can be sourced from:
+1. **Production Registry (`registry.suse.com`)**: Default for official signed releases (`DOCA_USE_PREBUILT_CONTAINER="production"`).
+2. **Development Registry (`registry.suse.de`)**: Configurable path for development builds (`DOCA_USE_PREBUILT_CONTAINER="development"`, using `INTERNAL_DOCA_DRIVER_REGISTRY_16_1`, `INTERNAL_DOCA_DRIVER_REGISTRY`, or `DOCA_DRIVER_REPOSITORY`). Automatically mirrored to the in-cluster registry if the target host cannot access the internal development registry directly.
+3. **Target Node Build**: Built on the node from sources via `doca-driver-build` using `--build-doca-driver` (`DOCA_USE_PREBUILT_CONTAINER="false"`).
+
+```bash
+# Deploy GPU Operator and Network Operator together with precompiled DOCA drivers and auto-generated NicClusterPolicy
+TARGET_OS="16.1" ./deploy.sh --network-operator --precompiled-doca-driver --apply-nic-cluster-policy
+
+# Deploy Network Operator using development registry on registry.suse.de
+TARGET_OS="16.1" DOCA_USE_PREBUILT_CONTAINER="development" \
+  DOCA_DRIVER_REPOSITORY="registry.suse.de/nvidia/containerfile_doca/nvidia" \
+  ./deploy.sh --network-operator --apply-nic-cluster-policy
+
+# Deploy Network Operator and build precompiled DOCA driver container on the target node
+TARGET_OS="vera72" ./deploy.sh --network-operator --build-doca-driver --apply-nic-cluster-policy
+
+# Deploy only Network Operator (skipping GPU Operator) with precompiled DOCA drivers
+TARGET_OS="16.1" ./deploy.sh --network-operator-only --precompiled-doca-driver --apply-nic-cluster-policy
+```
+
+##### Synchronizing OBS DOCA Driver Container Tags with SCC (`update-dockerfile-tags.py`)
+
+SUSE Linux Enterprise maintenance releases maintain kABI compatibility for standard kernels (`kernel-default`, `kernel-64kb`) across package releases. Consequently, a single DOCA driver container built in OBS can run across all maintenance kernels of that product release.
+
+Before committing OBS package updates to IBS (`osc commit`), run `update-dockerfile-tags.py` (located in the `doca-driver-build` package checkout) to query the SUSE Customer Center (SCC) package search API for all available maintenance kernel versions and automatically adapt `#!BuildTag:` directives for each kernel version (both standard `doca<doca_ver>-...` format and legacy unprefixed format):
+
+```bash
+cd ~/ibs/home/fcrozat/nvidia/doca-driver-build
+
+# Preview tags for doca-driver-build (dry-run)
+./update-dockerfile-tags.py --dry-run .
+
+# Update all flavor Dockerfiles in both SLES 16.1 and SLES 16.0 checkouts
+./update-dockerfile-tags.py --all
+
+# Check in CI or git hooks if tags are up-to-date (returns exit code 1 if updates needed)
+./update-dockerfile-tags.py --check .
+```
+
+> **Note:** NVIDIA kernel flavors (such as `nvidia64kb`) do **not** maintain kABI compatibility across releases and are automatically pinned to their specific target kernel version without multi-release tag expansion.
 
 #### Only install Kubernetes (k3s or rke2)
 

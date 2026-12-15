@@ -633,33 +633,83 @@ fi
 
 # Network Operator options (modes 3 and 4)
 BUILD_DOCA="false"
+USE_PRECOMPILED_DOCA="true"
+DOCA_SOURCE="production"
 if [[ "$mode_choice" == "3" || "$mode_choice" == "4" ]]; then
-  local build_doca_var="BUILD_DOCA_DRIVER_${target_key}"
-  local cur_build_doca
-  cur_build_doca=$(_existing "$build_doca_var" || echo "false")
-  say "DOCA Driver Options:"
-  say "  - true  : build and push precompiled DOCA-OFED driver container on remote host"
-  say "  - false : use standard drivers or mirror a prebuilt image"
-  ask BUILD_DOCA "Build DOCA driver container on target? (true/false):" "$cur_build_doca"
-  BUILD_DOCA="${BUILD_DOCA:-$cur_build_doca}"
-  write_env "$build_doca_var" "$BUILD_DOCA"
-  if [[ "$BUILD_DOCA" == "true" ]]; then
-    DEPLOY_FLAGS+=("--build-doca-driver")
-  else
-    local doca_prebuilt_var="DOCA_DRIVER_PREBUILT_IMAGE_${target_key}"
-    local cur_doca_img
-    cur_doca_img=$(_existing "$doca_prebuilt_var" || true)
-    ask cur_doca_img "Prebuilt DOCA driver image (optional, Enter to skip):" "$cur_doca_img"
-    if [[ -n "$cur_doca_img" ]]; then
-      write_env "$doca_prebuilt_var" "$cur_doca_img"
-    fi
-  fi
+  local doca_precompiled_var="USE_PRECOMPILED_DOCA_DRIVER_${target_key}"
+  local cur_doca_precompiled
+  cur_doca_precompiled=$(_existing "$doca_precompiled_var" || echo "true")
+  say "Precompiled DOCA-OFED Driver Options (NVIDIA Network Operator):"
+  say "  Precompiled driver containers avoid needing kernel headers and compilers on worker nodes."
+  ask USE_PRECOMPILED_DOCA "Use precompiled DOCA driver container? (true/false):" "$cur_doca_precompiled"
+  USE_PRECOMPILED_DOCA="${USE_PRECOMPILED_DOCA:-$cur_doca_precompiled}"
+  write_env "$doca_precompiled_var" "$USE_PRECOMPILED_DOCA"
 
-  local nic_policy_file=""
-  nic_policy_file=$(_existing "NIC_CLUSTER_POLICY_FILE" || true)
-  ask nic_policy_file "Path to NicClusterPolicy YAML file (optional, Enter to skip):" "$nic_policy_file"
-  if [[ -n "$nic_policy_file" ]]; then
-    write_env "NIC_CLUSTER_POLICY_FILE" "$nic_policy_file"
+  if [[ "$USE_PRECOMPILED_DOCA" == "true" ]]; then
+    local doca_prebuilt_var="DOCA_USE_PREBUILT_CONTAINER_${target_key}"
+    local cur_doca_source
+    cur_doca_source=$(_existing "$doca_prebuilt_var" || echo "production")
+    say "DOCA Driver Container Source:"
+    say "  1) production  : Official SUSE registry (registry.suse.com/third-party/nvidia)"
+    say "  2) development : SUSE internal development registry (registry.suse.de)"
+    say "  3) target      : Build precompiled container on target host via doca-driver-build"
+    local doca_source_choice
+    case "$cur_doca_source" in
+      development|true) doca_source_choice="2" ;;
+      false) doca_source_choice="3" ;;
+      *) doca_source_choice="1" ;;
+    esac
+    ask doca_source_choice "Select DOCA driver container source [1-3]:" "$doca_source_choice"
+    case "$doca_source_choice" in
+      2)
+        DOCA_SOURCE="development"
+        write_env "$doca_prebuilt_var" "development"
+        local doca_repo_var="DOCA_DRIVER_REPOSITORY_${target_key}"
+        local cur_doca_repo
+        cur_doca_repo=$(_existing "$doca_repo_var" || echo "${INTERNAL_DOCA_DRIVER_REGISTRY_16_1:-registry.suse.de/nvidia/containerfile_doca/nvidia}")
+        ask DOCA_DRIVER_REPO_PATH "Development DOCA driver repository:" "$cur_doca_repo"
+        write_env "$doca_repo_var" "${DOCA_DRIVER_REPO_PATH:-$cur_doca_repo}"
+        ;;
+      3)
+        DOCA_SOURCE="false"
+        BUILD_DOCA="true"
+        write_env "$doca_prebuilt_var" "false"
+        write_env "BUILD_DOCA_DRIVER_${target_key}" "true"
+        DEPLOY_FLAGS+=("--build-doca-driver")
+        ;;
+      *)
+        DOCA_SOURCE="production"
+        write_env "$doca_prebuilt_var" "production"
+        ;;
+    esac
+
+    # NicClusterPolicy configuration
+    say "NicClusterPolicy configuration:"
+    local apply_ncp_var="APPLY_NIC_CLUSTER_POLICY_${target_key}"
+    local cur_apply_ncp
+    cur_apply_ncp=$(_existing "$apply_ncp_var" || echo "true")
+    local apply_ncp
+    ask apply_ncp "Automatically generate & apply NicClusterPolicy with precompiled driver? (true/false):" "$cur_apply_ncp"
+    apply_ncp="${apply_ncp:-$cur_apply_ncp}"
+    write_env "$apply_ncp_var" "$apply_ncp"
+    if [[ "$apply_ncp" == "true" ]]; then
+      DEPLOY_FLAGS+=("--apply-nic-cluster-policy")
+    else
+      local nic_policy_file=""
+      nic_policy_file=$(_existing "NIC_CLUSTER_POLICY_FILE" || true)
+      ask nic_policy_file "Path to custom NicClusterPolicy YAML file (optional, Enter to skip):" "$nic_policy_file"
+      if [[ -n "$nic_policy_file" ]]; then
+        write_env "NIC_CLUSTER_POLICY_FILE" "$nic_policy_file"
+      fi
+    fi
+  else
+    write_env "$doca_precompiled_var" "false"
+    local nic_policy_file=""
+    nic_policy_file=$(_existing "NIC_CLUSTER_POLICY_FILE" || true)
+    ask nic_policy_file "Path to NicClusterPolicy YAML file (optional, Enter to skip):" "$nic_policy_file"
+    if [[ -n "$nic_policy_file" ]]; then
+      write_env "NIC_CLUSTER_POLICY_FILE" "$nic_policy_file"
+    fi
   fi
 fi
 
@@ -737,7 +787,11 @@ if [[ "$mode_choice" == "1" || "$mode_choice" == "3" ]]; then
   step "GPU Driver Source: $USE_PREBUILT (version: ${NVIDIA_DRIVER_VERSION:-default})"
 fi
 if [[ "$mode_choice" == "3" || "$mode_choice" == "4" ]]; then
-  step "Network Operator:  enabled (build DOCA: $BUILD_DOCA)"
+  if [[ "$USE_PRECOMPILED_DOCA" == "true" ]]; then
+    step "Network Operator:  enabled (precompiled DOCA: source=$DOCA_SOURCE)"
+  else
+    step "Network Operator:  enabled (build DOCA: $BUILD_DOCA)"
+  fi
 fi
 step "Config File:       $ENV_FILE"
 step "Command:           ${deploy_cmd[*]}"

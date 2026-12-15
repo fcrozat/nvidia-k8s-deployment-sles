@@ -31,7 +31,13 @@ OPTIONS
   --rke2-only                Install the rke2 cluster only (no GPU Operator).
   --network-operator         Also deploy the NVIDIA Network Operator.
   --network-operator-only    Deploy only the Network Operator, skip GPU Operator.
-  --build-doca-driver        Build/push the precompiled DOCA-OFED driver container.
+  --precompiled-doca-driver  Use precompiled DOCA-OFED driver container for Network Operator.
+  --no-precompiled-doca-driver Disable precompiled DOCA-OFED driver container.
+  --doca-source=<source>     DOCA driver source: 'production' (registry.suse.com),
+                             'development' (registry.suse.de), or 'false' (build on node).
+  --doca-repository=<repo>   Repository path for DOCA driver container.
+  --apply-nic-cluster-policy Automatically generate and apply NicClusterPolicy.
+  --build-doca-driver        Build/push the precompiled DOCA-OFED driver container on target.
   -h, --help                 Show this help and exit.
 
 To use a prebuilt DOCA driver container instead of building it, set
@@ -40,11 +46,13 @@ DOCA_DRIVER_PREBUILT_IMAGE=<registry>/<repo>:<tag> and omit --build-doca-driver.
 Environment overrides (see README.md for the full list):
   TARGET_HOST, TARGET_USER, K8S_DISTRO, NEEDS_MIRROR, USE_PREBUILT_CONTAINER,
   USE_PRECOMPILED, GPU_OPERATOR_VERSION, NIC_CLUSTER_POLICY_FILE, DEPLOY_LOG,
-  DOCA_DRIVER_PREBUILT_IMAGE
+  USE_PRECOMPILED_DOCA_DRIVER, DOCA_USE_PREBUILT_CONTAINER, DOCA_DRIVER_REPOSITORY,
+  INTERNAL_DOCA_DRIVER_REGISTRY, APPLY_NIC_CLUSTER_POLICY, DOCA_DRIVER_PREBUILT_IMAGE
 
 Examples:
   ./deploy.sh 16.1
   TARGET_OS=vera72 ./deploy.sh --network-operator --build-doca-driver
+  TARGET_OS=16.1 ./deploy.sh --network-operator --precompiled-doca-driver
 EOF
 }
 
@@ -73,6 +81,34 @@ while [[ $# -gt 0 ]]; do
   --network-operator-only)
     NETWORK_OPERATOR_ONLY=true
     DEPLOY_NETWORK_OPERATOR=true
+    shift
+    ;;
+  --precompiled-doca-driver)
+    USE_PRECOMPILED_DOCA_DRIVER=true
+    shift
+    ;;
+  --no-precompiled-doca-driver)
+    USE_PRECOMPILED_DOCA_DRIVER=false
+    shift
+    ;;
+  --doca-source=*)
+    DOCA_USE_PREBUILT_CONTAINER="${1#*=}"
+    shift
+    ;;
+  --doca-source)
+    DOCA_USE_PREBUILT_CONTAINER="$2"
+    shift 2
+    ;;
+  --doca-repository=*)
+    DOCA_DRIVER_REPOSITORY="${1#*=}"
+    shift
+    ;;
+  --doca-repository)
+    DOCA_DRIVER_REPOSITORY="$2"
+    shift 2
+    ;;
+  --apply-nic-cluster-policy)
+    APPLY_NIC_CLUSTER_POLICY=true
     shift
     ;;
   --build-doca-driver)
@@ -158,33 +194,107 @@ doca_repo_var="DOCA_DRIVER_REPO_${TARGET_KEY}"
 DOCA_DRIVER_REPO="${DOCA_DRIVER_REPO:-${!doca_repo_var:-https://github.com/fcrozat/doca-driver-build.git}}"
 doca_branch_var="DOCA_DRIVER_BRANCH_${TARGET_KEY}"
 DOCA_DRIVER_BRANCH="${DOCA_DRIVER_BRANCH:-${!doca_branch_var:-SLES16}}"
-DOCA_VERSION="${DOCA_VERSION:-3.5.0}"
-DOCA_OFED_VERSION="${DOCA_OFED_VERSION:-26.07-0.7.7.0}"
-DOCA_CONTAINER_VER="${DOCA_CONTAINER_VER:-0}"
+doca_ver_var="DOCA_VERSION_${TARGET_KEY}"
+doca_ofed_var="DOCA_OFED_VERSION_${TARGET_KEY}"
+doca_container_ver_var="DOCA_CONTAINER_VER_${TARGET_KEY}"
+DOCA_VERSION="${DOCA_VERSION:-${!doca_ver_var:-}}"
+DOCA_OFED_VERSION="${DOCA_OFED_VERSION:-${!doca_ofed_var:-}}"
+DOCA_CONTAINER_VER="${DOCA_CONTAINER_VER:-${!doca_container_ver_var:-0}}"
 DOCA_DRIVER_IMAGE="${DOCA_DRIVER_IMAGE:-doca-driver}"
+
+# Precompiled DOCA Driver settings (for NVIDIA Network Operator)
+use_precompiled_doca_var="USE_PRECOMPILED_DOCA_DRIVER_${TARGET_KEY}"
+doca_use_prebuilt_var="DOCA_USE_PREBUILT_CONTAINER_${TARGET_KEY}"
+doca_repo_path_var="DOCA_DRIVER_REPOSITORY_${TARGET_KEY}"
+doca_ver_prefix_var="DOCA_VERSION_PREFIX_${TARGET_KEY}"
+apply_nic_policy_var="APPLY_NIC_CLUSTER_POLICY_${TARGET_KEY}"
+
+if [ "$BUILD_DOCA_DRIVER" == "true" ]; then
+  DOCA_USE_PREBUILT_CONTAINER="false"
+fi
+
+DOCA_USE_PREBUILT_CONTAINER="${DOCA_USE_PREBUILT_CONTAINER:-${!doca_use_prebuilt_var:-production}}"
+USE_PRECOMPILED_DOCA_DRIVER="${USE_PRECOMPILED_DOCA_DRIVER:-${!use_precompiled_doca_var:-true}}"
+DOCA_DRIVER_REPOSITORY="${DOCA_DRIVER_REPOSITORY:-${!doca_repo_path_var:-}}"
+DOCA_VERSION_PREFIX="${DOCA_VERSION_PREFIX:-${!doca_ver_prefix_var:-}}"
+APPLY_NIC_CLUSTER_POLICY="${APPLY_NIC_CLUSTER_POLICY:-${!apply_nic_policy_var:-false}}"
+
 # Set to a full image reference to mirror a prebuilt DOCA driver container into the in-cluster
 # registry instead of building it on the node (overridable per target).
 doca_prebuilt_var="DOCA_DRIVER_PREBUILT_IMAGE_${TARGET_KEY}"
 DOCA_DRIVER_PREBUILT_IMAGE="${DOCA_DRIVER_PREBUILT_IMAGE:-${!doca_prebuilt_var:-}}"
 
+# Configure safe SSH execution for remote commands
+REMOTE_SSH=(ssh)
+if [[ "$TARGET_USER" == *"@"* ]]; then
+  REMOTE_SSH+=(-l "$TARGET_USER" "$TARGET_HOST")
+elif [ -n "$TARGET_USER" ]; then
+  REMOTE_SSH+=("$TARGET_USER@$TARGET_HOST")
+else
+  REMOTE_SSH+=("$TARGET_HOST")
+fi
+
 # Detect SLES version early for log filename
 echo "Detecting SLES version on remote host..."
-SLES=$(ssh $TARGET_USER@$TARGET_HOST 'source /etc/os-release && echo $VERSION_ID')
+SLES=$("${REMOTE_SSH[@]}" 'source /etc/os-release && echo $VERSION_ID')
 if [ -z "$SLES" ]; then
   echo "Failed to detect SLES version. Defaulting to 15.7"
   SLES=15.7
 fi
 echo "Detected SLES version: $SLES"
 
-# Detect kernel version if using precompiled drivers
-if [ "$USE_PRECOMPILED" == "true" ]; then
-  echo "Detecting kernel version on remote host for precompiled drivers..."
-  KERNEL_VERSION=$(ssh $TARGET_USER@$TARGET_HOST 'uname -r')
+# Resolve default DOCA versions based on SLES version if not explicitly set
+if [ -z "$DOCA_VERSION" ]; then
+  if [[ "$SLES" == "16"* ]]; then
+    DOCA_VERSION="3.6.0"
+    DOCA_OFED_VERSION="${DOCA_OFED_VERSION:-2610.0.60}"
+  else
+    DOCA_VERSION="3.5.0"
+    DOCA_OFED_VERSION="${DOCA_OFED_VERSION:-26.07-0.7.7.0}"
+  fi
+else
+  DOCA_OFED_VERSION="${DOCA_OFED_VERSION:-26.07-0.7.7.0}"
+fi
+if [ -z "$DOCA_VERSION_PREFIX" ]; then
+  DOCA_VERSION_PREFIX="doca${DOCA_VERSION}-${DOCA_OFED_VERSION}-${DOCA_CONTAINER_VER}"
+fi
+
+# Resolve default DOCA driver repository if not explicitly configured
+if [ -z "$DOCA_DRIVER_REPOSITORY" ]; then
+  if [ "$DOCA_USE_PREBUILT_CONTAINER" == "production" ]; then
+    DOCA_DRIVER_REPOSITORY="registry.suse.com/third-party/nvidia"
+  elif [ "$DOCA_USE_PREBUILT_CONTAINER" != "false" ]; then
+    if [[ "$SLES" == "15.6"* ]]; then
+      DEFAULT_INTERNAL_DOCA_REGISTRY="$INTERNAL_DOCA_DRIVER_REGISTRY_15SP6"
+    elif [[ "$SLES" == "15.7"* ]]; then
+      DEFAULT_INTERNAL_DOCA_REGISTRY="$INTERNAL_DOCA_DRIVER_REGISTRY_15SP7"
+    elif [[ "$SLES" == "16.1"* ]]; then
+      DEFAULT_INTERNAL_DOCA_REGISTRY="${INTERNAL_DOCA_DRIVER_REGISTRY_16_1:-$INTERNAL_DOCA_DRIVER_REGISTRY_16}"
+    else
+      DEFAULT_INTERNAL_DOCA_REGISTRY="$INTERNAL_DOCA_DRIVER_REGISTRY_16"
+    fi
+    DOCA_DRIVER_REPOSITORY="${DEFAULT_INTERNAL_DOCA_REGISTRY:-${INTERNAL_DOCA_DRIVER_REGISTRY:-${INTERNAL_REGISTRY:+${INTERNAL_REGISTRY}/nvidia/containerfile_doca/nvidia}}}"
+  fi
+fi
+
+# Detect kernel version and architecture if using precompiled GPU or DOCA drivers
+if [ "$USE_PRECOMPILED" == "true" ] || [ "$USE_PRECOMPILED_DOCA_DRIVER" == "true" ]; then
+  echo "Detecting kernel version and architecture on remote host for precompiled drivers..."
+  KERNEL_VERSION=$("${REMOTE_SSH[@]}" 'uname -r')
   if [ -z "$KERNEL_VERSION" ]; then
-    echo "Error: Failed to detect kernel version. Required for USE_PRECOMPILED=true"
+    echo "Error: Failed to detect kernel version. Required for precompiled drivers"
     exit 1
   fi
   echo "Detected kernel version: $KERNEL_VERSION"
+
+  TARGET_ARCH=$("${REMOTE_SSH[@]}" 'uname -m')
+  if [ "$TARGET_ARCH" = "aarch64" ] || [ "$TARGET_ARCH" = "arm64" ]; then
+    TAG_ARCH="arm64"
+  else
+    TAG_ARCH="amd64"
+  fi
+  echo "Detected target architecture: $TARGET_ARCH ($TAG_ARCH)"
+  FULL_DOCA_TAG="${DOCA_VERSION_PREFIX}-${KERNEL_VERSION}-sles${SLES}-${TAG_ARCH}"
 fi
 
 # Set up logging with OS version in filename
@@ -204,7 +314,7 @@ done
 
 # --- Remote Dependency Checks ---
 # Install required packages on the remote host if they are not already present.
-ssh $TARGET_USER@$TARGET_HOST "bash -s" <<'EOF'
+"${REMOTE_SSH[@]}" "bash -s" <<'EOF'
   sudo zypper --non-interactive refresh || true
   for pkg in git-core podman make; do
     if ! rpm -q $pkg > /dev/null 2>&1; then
@@ -236,7 +346,7 @@ EOF
 # module from the .pp that RPM already ships - no download, no forced reinstall.
 # shellcheck disable=SC2029
 ensure_k3s_selinux_module() {
-  ssh $TARGET_USER@$TARGET_HOST "bash -s" <<'EOF'
+  "${REMOTE_SSH[@]}" "bash -s" <<'EOF'
       rpm -q k3s-selinux > /dev/null 2>&1 || exit 0
       sudo semodule -l 2>/dev/null | grep -q '^k3s' && exit 0
       pp="$(rpm -ql k3s-selinux | grep '\.pp$' | head -1)"
@@ -251,7 +361,7 @@ EOF
 if [ "$K8S_DISTRO" == "k3s" ]; then
   # Stop and disable RKE2 if it is deployed on the system
   echo "Checking if rke2 is deployed on remote host..."
-  ssh $TARGET_USER@$TARGET_HOST "bash -s" <<'EOF'
+  "${REMOTE_SSH[@]}" "bash -s" <<'EOF'
       rke2_found=false
       for service in rke2-server rke2-agent; do
         if systemctl list-unit-files "${service}.service" >/dev/null 2>&1 || [ -f "/etc/systemd/system/${service}.service" ] || [ -f "/usr/lib/systemd/system/${service}.service" ] || [ -f "/lib/systemd/system/${service}.service" ]; then
@@ -282,7 +392,7 @@ EOF
 
   # Remove rke2-selinux RPM if present (conflicts with k3s-selinux)
   echo "Removing rke2-selinux RPM if present..."
-  ssh $TARGET_USER@$TARGET_HOST "bash -s" <<'EOF'
+  "${REMOTE_SSH[@]}" "bash -s" <<'EOF'
       if rpm -q rke2-selinux > /dev/null 2>&1; then
         echo "Removing rke2-selinux (conflicts with k3s-selinux)..."
         sudo zypper rm -y rke2-selinux
@@ -299,20 +409,20 @@ EOF
 
   echo "Checking k3s status on remote host..."
   # Check if k3s service is active on the remote machine
-  if ! ssh $TARGET_USER@$TARGET_HOST "sudo systemctl is-active --quiet k3s"; then
+  if ! "${REMOTE_SSH[@]}" "sudo systemctl is-active --quiet k3s"; then
     echo "k3s not found or not active on remote host. Installing k3s..."
     # Use the official install script
     # Refresh repositories first so stale metadata doesn't cause 404s on package downloads
-    ssh $TARGET_USER@$TARGET_HOST "sudo zypper --non-interactive refresh" || true
-    if ! ssh $TARGET_USER@$TARGET_HOST "curl -sfL https://get.k3s.io | sudo sh -"; then
+    "${REMOTE_SSH[@]}" "sudo zypper --non-interactive refresh" || true
+    if ! "${REMOTE_SSH[@]}" "curl -sfL https://get.k3s.io | sudo sh -"; then
       # The k3s install script adds its own repo; refresh it and retry once
       echo "k3s install failed. Refreshing repositories and retrying..."
-      ssh $TARGET_USER@$TARGET_HOST "sudo zypper --non-interactive refresh -f" || true
-      ssh $TARGET_USER@$TARGET_HOST "curl -sfL https://get.k3s.io | sudo sh -"
+      "${REMOTE_SSH[@]}" "sudo zypper --non-interactive refresh -f" || true
+      "${REMOTE_SSH[@]}" "curl -sfL https://get.k3s.io | sudo sh -"
     fi
     echo "k3s installed. Waiting for it to be ready..."
     # Wait for kubeconfig to be available
-    until ssh $TARGET_USER@$TARGET_HOST "sudo test -f /etc/rancher/k3s/k3s.yaml"; do
+    until "${REMOTE_SSH[@]}" "sudo test -f /etc/rancher/k3s/k3s.yaml"; do
       echo -n "."
       sleep 5
     done
@@ -328,7 +438,7 @@ EOF
 elif [ "$K8S_DISTRO" == "rke2" ]; then
   # Stop and disable K3s if it is deployed on the system
   echo "Checking if k3s is deployed on remote host..."
-  ssh $TARGET_USER@$TARGET_HOST "bash -s" <<'EOF'
+  "${REMOTE_SSH[@]}" "bash -s" <<'EOF'
       k3s_found=false
       for service in k3s k3s-agent; do
         if systemctl list-unit-files "${service}.service" >/dev/null 2>&1 || [ -f "/etc/systemd/system/${service}.service" ] || [ -f "/usr/lib/systemd/system/${service}.service" ] || [ -f "/lib/systemd/system/${service}.service" ]; then
@@ -359,7 +469,7 @@ EOF
 
   # Remove k3s-selinux RPM if present (conflicts with rke2)
   echo "Removing k3s-selinux RPM if present..."
-  ssh $TARGET_USER@$TARGET_HOST "bash -s" <<'EOF'
+  "${REMOTE_SSH[@]}" "bash -s" <<'EOF'
       if rpm -q k3s-selinux > /dev/null 2>&1; then
         echo "Removing k3s-selinux (conflicts with rke2)..."
         sudo zypper rm -y k3s-selinux
@@ -367,18 +477,18 @@ EOF
 EOF
 
   echo "Checking rke2 status on remote host..."
-  if ! ssh $TARGET_USER@$TARGET_HOST "sudo systemctl is-active --quiet rke2-server"; then
+  if ! "${REMOTE_SSH[@]}" "sudo systemctl is-active --quiet rke2-server"; then
     echo "rke2-server not found or not active on remote host. Installing rke2..."
     if [ "$RKE2_NO_RPM" == "true" ]; then
       echo "Installing rke2 without RPM (tarball method)..."
-      ssh $TARGET_USER@$TARGET_HOST "curl -sfL https://get.rke2.io | sudo INSTALL_RKE2_METHOD=tar sh -"
+      "${REMOTE_SSH[@]}" "curl -sfL https://get.rke2.io | sudo INSTALL_RKE2_METHOD=tar sh -"
     else
-      ssh $TARGET_USER@$TARGET_HOST "curl -sfL https://get.rke2.io | sudo sh -"
+      "${REMOTE_SSH[@]}" "curl -sfL https://get.rke2.io | sudo sh -"
     fi
-    ssh $TARGET_USER@$TARGET_HOST "sudo systemctl enable rke2-server.service && sudo systemctl start rke2-server.service"
+    "${REMOTE_SSH[@]}" "sudo systemctl enable rke2-server.service && sudo systemctl start rke2-server.service"
     echo "rke2 installed and started. Waiting for it to be ready..."
     # Wait for kubeconfig to be available
-    until ssh $TARGET_USER@$TARGET_HOST "sudo test -f /etc/rancher/rke2/rke2.yaml"; do
+    until "${REMOTE_SSH[@]}" "sudo test -f /etc/rancher/rke2/rke2.yaml"; do
       echo -n "."
       sleep 5
     done
@@ -399,7 +509,7 @@ fi
 # Configure firewall on remote host if firewalld is active
 echo "Checking firewall on remote host..."
 # shellcheck disable=SC2029
-ssh $TARGET_USER@$TARGET_HOST "bash -s" <<EOF
+"${REMOTE_SSH[@]}" "bash -s" <<EOF
   if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
     echo "firewalld is active on remote host. Opening required ports and trusting cluster subnets..."
     sudo firewall-cmd --permanent --add-port=6443/tcp
@@ -418,7 +528,7 @@ EOF
 KUBECONFIG_PATH="$PWD/${K8S_DISTRO}-sles${SLES}.yaml"
 echo "Fetching kubeconfig from remote host..."
 # shellcheck disable=SC2029
-if ! ssh $TARGET_USER@$TARGET_HOST "sudo cat $REMOTE_KUBECONFIG" >$KUBECONFIG_PATH; then
+if ! "${REMOTE_SSH[@]}" "sudo cat $REMOTE_KUBECONFIG" >$KUBECONFIG_PATH; then
   echo "Failed to fetch kubeconfig from remote host."
   exit 1
 fi
@@ -536,6 +646,15 @@ show_post_deployment_info() {
     echo "  kubectl get pods -n ${NETWORK_OPERATOR_NAMESPACE:-nvidia-network-operator} -w"
     echo "  kubectl get nicclusterpolicy"
     echo ""
+    if [ "$USE_PRECOMPILED_DOCA_DRIVER" == "true" ]; then
+      echo "Precompiled DOCA driver container details:"
+      echo "  Repository:  ${EFFECTIVE_DOCA_REPOSITORY}"
+      echo "  Image:       ${DOCA_DRIVER_IMAGE}"
+      echo "  Version:     ${DOCA_VERSION_PREFIX}"
+      echo "  Full Tag:    ${FULL_DOCA_TAG:-${DOCA_VERSION_PREFIX}-...}"
+      echo "  Precompiled: forcePrecompiled=true"
+      echo ""
+    fi
   fi
   echo "==============================================================================="
   echo ""
@@ -599,14 +718,14 @@ echo "Registry ClusterIP: $REGISTRY_IP"
 
 # --- Configure K8s Node for insecure registry ---
 # shellcheck disable=SC2029
-CONFIG_CHECK=$(ssh $TARGET_USER@$TARGET_HOST "grep -q '$REGISTRY_IP:5000' $REGISTRY_FILE 2>/dev/null && grep -q '$INTERNAL_REGISTRY' $REGISTRY_FILE 2>/dev/null && echo 'CONFIGURED' || true")
+CONFIG_CHECK=$("${REMOTE_SSH[@]}" "grep -q '$REGISTRY_IP:5000' $REGISTRY_FILE 2>/dev/null && grep -q '$INTERNAL_REGISTRY' $REGISTRY_FILE 2>/dev/null && echo 'CONFIGURED' || true")
 
 if [ "$CONFIG_CHECK" == "CONFIGURED" ]; then
   echo "Cluster already configured for insecure registry."
 else
   echo "Configuring node to trust the insecure registry..."
   # shellcheck disable=SC2087
-  ssh $TARGET_USER@$TARGET_HOST "bash -s" <<EOF
+  "${REMOTE_SSH[@]}" "bash -s" <<EOF
 set -e
 # Ensure dir exists (likely already does)
 sudo mkdir -p $(dirname $REGISTRY_FILE)
@@ -704,20 +823,106 @@ EOF
 
   rm -f "$net_values"
 
-  # 5. Optionally apply NicClusterPolicy if provided
+  # 5. Optionally apply NicClusterPolicy if provided or requested
   if [ -n "${NIC_CLUSTER_POLICY_FILE:-}" ] && [ -f "${NIC_CLUSTER_POLICY_FILE:-}" ]; then
     echo "Applying NicClusterPolicy from ${NIC_CLUSTER_POLICY_FILE}..."
-    kubectl apply -f "$NIC_CLUSTER_POLICY_FILE"
+    local rendered_policy
+    rendered_policy=$(sed -e "s|<REGISTRY_IP>|${REGISTRY_IP}|g" \
+                          -e "s|<DOCA_DRIVER_REPOSITORY>|${EFFECTIVE_DOCA_REPOSITORY}|g" \
+                          -e "s|<DOCA_DRIVER_IMAGE>|${DOCA_DRIVER_IMAGE}|g" \
+                          -e "s|<DOCA_VERSION_PREFIX>|${DOCA_VERSION_PREFIX}|g" \
+                          "$NIC_CLUSTER_POLICY_FILE")
+    if [ "$USE_PRECOMPILED_DOCA_DRIVER" == "true" ]; then
+      rendered_policy=$(echo "$rendered_policy" | sed \
+        -e "s|forcePrecompiled:.*|forcePrecompiled: true|g" \
+        -e "s|version:.*doca.*|version: ${DOCA_VERSION_PREFIX}|g")
+    fi
+    echo "$rendered_policy" | kubectl apply -f -
+  elif [ "$APPLY_NIC_CLUSTER_POLICY" == "true" ]; then
+    echo "Generating and applying default NicClusterPolicy..."
+    generate_nic_cluster_policy | kubectl apply -f -
+  else
+    echo ""
+    echo "Note: NicClusterPolicy was not applied (NIC_CLUSTER_POLICY_FILE not set)."
+    if [ "$USE_PRECOMPILED_DOCA_DRIVER" == "true" ]; then
+      echo "To configure NicClusterPolicy for precompiled DOCA drivers, set:"
+      echo "  spec.ofedDriver.repository: ${EFFECTIVE_DOCA_REPOSITORY}"
+      echo "  spec.ofedDriver.image: ${DOCA_DRIVER_IMAGE}"
+      echo "  spec.ofedDriver.version: ${DOCA_VERSION_PREFIX}"
+      echo "  spec.ofedDriver.forcePrecompiled: true"
+    fi
+    echo "See nic-cluster-policy.yaml.example for a full manifest template."
+    echo ""
+  fi
+
+  # Restart existing OFED driver pods if any, so they pick up newly applied policy or mirrored container
+  if kubectl get pods -n "$net_ns" -l nvidia.com/ofed-driver --no-headers 2>/dev/null | grep -q .; then
+    echo "Restarting OFED driver pods to apply updated configuration..."
+    kubectl delete pod -n "$net_ns" -l nvidia.com/ofed-driver --ignore-not-found
   fi
 
   echo "NVIDIA Network Operator deployment complete."
 }
 
+generate_nic_cluster_policy() {
+  cat <<EOF
+apiVersion: mellanox.com/v1alpha1
+kind: NicClusterPolicy
+metadata:
+  name: nic-cluster-policy
+spec:
+  ofedDriver:
+    image: ${DOCA_DRIVER_IMAGE}
+    repository: ${EFFECTIVE_DOCA_REPOSITORY}
+    version: ${DOCA_VERSION_PREFIX}
+    forcePrecompiled: ${USE_PRECOMPILED_DOCA_DRIVER}
+    startupProbe:
+      initialDelaySeconds: 10
+      periodSeconds: 20
+    livenessProbe:
+      initialDelaySeconds: 30
+      periodSeconds: 30
+    readinessProbe:
+      initialDelaySeconds: 10
+      periodSeconds: 30
+    upgradePolicy:
+      autoUpgrade: true
+      maxParallelUpgrades: 1
+      safeLoad: false
+      drain:
+        enable: true
+        force: true
+        timeoutSeconds: 300
+        deleteEmptyDir: true
+  rdmaSharedDevicePlugin:
+    image: k8s-rdma-shared-dev-plugin
+    repository: nvcr.io/nvidia/mellanox
+    version: network-operator-v26.7.0
+    config: |
+      {
+        "configList": [
+          {
+            "resourceName": "rdma_shared_device_a",
+            "rdmaHcaMax": 63,
+            "selectors": {
+              "vendors": ["15b3"],
+              "deviceIDs": [],
+              "drivers": [],
+              "ifNames": [],
+              "linkTypes": []
+            }
+          }
+        ]
+      }
+EOF
+}
+
 # Mirror a prebuilt DOCA driver container into the in-cluster registry. The registry is a ClusterIP,
 # so the image is relayed through the node (pull locally, load remotely, push from there).
 mirror_doca_driver() {
-  local src="$DOCA_DRIVER_PREBUILT_IMAGE"
-  local target="${REGISTRY_IP}:5000/nvidia/${DOCA_DRIVER_IMAGE}:${src##*:}"
+  local src="${1:-$DOCA_DRIVER_PREBUILT_IMAGE}"
+  local target_tag="${2:-${src##*:}}"
+  local target="${REGISTRY_IP}:5000/nvidia/${DOCA_DRIVER_IMAGE}:${target_tag}"
 
   echo "=================================================="
   echo "Mirroring prebuilt DOCA driver container..."
@@ -732,19 +937,23 @@ mirror_doca_driver() {
     *-amd64) platform=(--platform=linux/amd64) ;;
     *-arm64) platform=(--platform=linux/arm64) ;;
   esac
+  if [ ${#platform[@]} -eq 0 ] && [ -n "$TAG_ARCH" ]; then
+    platform=(--platform="linux/$TAG_ARCH")
+  fi
 
   if ! podman pull "${platform[@]}" "$src"; then
     echo "Error: Failed to pull prebuilt DOCA driver image $src"
     exit 1
   fi
-  if ! podman save "$src" | ssh $TARGET_USER@$TARGET_HOST \
+  if ! podman save "$src" | "${REMOTE_SSH[@]}" \
     "podman load && podman tag '$src' '$target' && podman push --tls-verify=false '$target'"; then
     echo "Error: Failed to mirror $src to $target"
     exit 1
   fi
+  # Invalidate containerd/CRI image cache on the node so pods pull the updated image from the local registry
+  "${REMOTE_SSH[@]}" "sudo env PATH=\"\$PATH:/usr/local/bin:/opt/rke2/bin\" crictl rmi '$target' 2>/dev/null || \
+                     sudo env PATH=\"\$PATH:/usr/local/bin:/opt/rke2/bin\" k3s crictl rmi '$target' 2>/dev/null || true"
   echo "DOCA driver container available in the in-cluster registry as $target"
-  echo "Set ofedDriver.repository=${REGISTRY_IP}:5000/nvidia, image=${DOCA_DRIVER_IMAGE}," \
-    "version=${src##*:} and forcePrecompiled=true in NIC_CLUSTER_POLICY_FILE."
 }
 
 build_doca_driver() {
@@ -759,7 +968,7 @@ build_doca_driver() {
   echo "Building DOCA Driver Container (${doca_ver} / OFED ${ofed_ver})..."
   echo "=================================================="
 
-  if ! ssh $TARGET_USER@$TARGET_HOST \
+  if ! "${REMOTE_SSH[@]}" \
     DOCA_REPO="$doca_repo" \
     DOCA_BRANCH="$doca_branch" \
     DOCA_VER="$doca_ver" \
@@ -850,13 +1059,36 @@ EOF
   fi
 }
 
+setup_doca_driver() {
+  if [ -n "$DOCA_DRIVER_PREBUILT_IMAGE" ]; then
+    mirror_doca_driver "$DOCA_DRIVER_PREBUILT_IMAGE"
+    EFFECTIVE_DOCA_REPOSITORY="${REGISTRY_IP}:5000/nvidia"
+  elif [ "$BUILD_DOCA_DRIVER" == "true" ] || [ "$DOCA_USE_PREBUILT_CONTAINER" == "false" ]; then
+    build_doca_driver
+    EFFECTIVE_DOCA_REPOSITORY="${REGISTRY_IP}:5000/nvidia"
+  elif [ "$USE_PRECOMPILED_DOCA_DRIVER" == "true" ]; then
+    if [ -z "$DOCA_DRIVER_REPOSITORY" ]; then
+      echo "Error: DOCA_DRIVER_REPOSITORY is not set and could not be determined for SLES $SLES."
+      exit 1
+    fi
+    local src_image="${DOCA_DRIVER_REPOSITORY}/${DOCA_DRIVER_IMAGE}:${FULL_DOCA_TAG}"
+    # Mirror if target cannot reach internal registry directly or if using internal dev registry
+    if [[ "$NEEDS_MIRROR" == "true" || "$DOCA_USE_PREBUILT_CONTAINER" != "production" || ( -n "$INTERNAL_REGISTRY" && "$DOCA_DRIVER_REPOSITORY" == *"$INTERNAL_REGISTRY"* ) ]]; then
+      echo "Mirroring precompiled DOCA driver container to in-cluster registry..."
+      mirror_doca_driver "$src_image" "$FULL_DOCA_TAG"
+      EFFECTIVE_DOCA_REPOSITORY="${REGISTRY_IP}:5000/nvidia"
+    else
+      EFFECTIVE_DOCA_REPOSITORY="$DOCA_DRIVER_REPOSITORY"
+    fi
+  else
+    EFFECTIVE_DOCA_REPOSITORY="${DOCA_DRIVER_REPOSITORY:-nvcr.io/nvidia/mellanox}"
+  fi
+  echo "Using DOCA driver repository: $EFFECTIVE_DOCA_REPOSITORY"
+}
+
 if [ "$NETWORK_OPERATOR_ONLY" == "true" ]; then
   echo "NETWORK_OPERATOR_ONLY is set to true. Skipping GPU Operator and deploying Network Operator..."
-  if [ "$BUILD_DOCA_DRIVER" == "true" ]; then
-    build_doca_driver
-  elif [ -n "$DOCA_DRIVER_PREBUILT_IMAGE" ]; then
-    mirror_doca_driver
-  fi
+  setup_doca_driver
   deploy_network_operator
   show_post_deployment_info "Network Operator deployment completed successfully!"
   exit 0
@@ -933,7 +1165,7 @@ if [ "$USE_PREBUILT_CONTAINER" != "false" ]; then
       echo "Error: Failed to pull prebuilt driver image $PREBUILT_DRIVER_IMAGE"
       exit 1
     fi
-    if ! podman save "$PREBUILT_DRIVER_IMAGE" | ssh $TARGET_USER@$TARGET_HOST "podman load"; then
+    if ! podman save "$PREBUILT_DRIVER_IMAGE" | "${REMOTE_SSH[@]}" "podman load"; then
       echo "Error: Failed to transfer prebuilt driver image to remote host"
       exit 1
     fi
@@ -949,7 +1181,7 @@ if [ "$USE_PREBUILT_CONTAINER" != "false" ]; then
       echo "Error: Failed to pull GPU operator image $GPU_OPERATOR_IMAGE"
       exit 1
     fi
-    if ! podman save "$GPU_OPERATOR_IMAGE" | ssh $TARGET_USER@$TARGET_HOST "podman load"; then
+    if ! podman save "$GPU_OPERATOR_IMAGE" | "${REMOTE_SSH[@]}" "podman load"; then
       echo "Error: Failed to transfer GPU operator image to remote host"
       exit 1
     fi
@@ -959,7 +1191,7 @@ else
 fi
 
 echo "Building and pushing container on remote host..."
-if ! ssh $TARGET_USER@$TARGET_HOST \
+if ! "${REMOTE_SSH[@]}" \
   NVIDIA_DRIVER_VERSION="$NVIDIA_DRIVER_VERSION" \
   GPU_OPERATOR_VERSION="$GPU_OPERATOR_VERSION" \
   GPU_OPERATOR_BRANCH="$GPU_OPERATOR_BRANCH" \
@@ -1688,9 +1920,7 @@ fi
 
 # Deploy Network Operator if requested
 if [ "$DEPLOY_NETWORK_OPERATOR" == "true" ]; then
-  if [ "$BUILD_DOCA_DRIVER" == "true" ]; then
-    build_doca_driver
-  fi
+  setup_doca_driver
   deploy_network_operator
 fi
 

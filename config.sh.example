@@ -78,15 +78,40 @@ DEPLOY_NETWORK_OPERATOR="false"
 NETWORK_OPERATOR_VERSION="v26.7.0"
 # NETWORK_OPERATOR_NAMESPACE="nvidia-network-operator"
 # NIC_CLUSTER_POLICY_FILE="" # Path to NicClusterPolicy YAML to apply (see nic-cluster-policy.yaml.example)
+# APPLY_NIC_CLUSTER_POLICY="true" # Auto-generate and apply NicClusterPolicy with precompiled settings
 
-# DOCA Driver Container configuration (for NVIDIA Network Operator)
-# Set BUILD_DOCA_DRIVER=true (or pass --build-doca-driver to deploy.sh) to build and push
-# the precompiled DOCA-OFED driver container using doca-driver-build.
-# Can also be set per target (e.g. BUILD_DOCA_DRIVER_vera72="true")
-BUILD_DOCA_DRIVER="false"
+# DOCA-OFED Driver Container configuration (for NVIDIA Network Operator)
+# See NVIDIA precompiled DOCA-OFED driver documentation:
+# https://docs.nvidia.com/networking/display/kubernetes2610/advanced/doca-drivers.html
+#
+# Enable precompiled DOCA driver (sets forcePrecompiled: true in NicClusterPolicy).
+# Recommended on SLES to avoid needing kernel-devel headers and compilers on worker nodes.
+USE_PRECOMPILED_DOCA_DRIVER="true"
+
+# DOCA driver container source:
+# - "production"  : pulls from official SUSE registry (registry.suse.com/third-party/nvidia)
+# - "development" : pulls from SUSE development registry (registry.suse.de in a configurable path)
+# - "false"       : builds the precompiled container on target node using doca-driver-build
+DOCA_USE_PREBUILT_CONTAINER="production"
+
+# Direct override for DOCA driver repository (optional, e.g. "registry.suse.com/third-party/nvidia")
+# DOCA_DRIVER_REPOSITORY=""
+
+# Configurable development registry paths on registry.suse.de (used when DOCA_USE_PREBUILT_CONTAINER="development" or "true")
+INTERNAL_DOCA_DRIVER_REGISTRY=""      # e.g. "registry.suse.de/nvidia/containerfile_doca/nvidia"
+INTERNAL_DOCA_DRIVER_REGISTRY_15SP6=""
+INTERNAL_DOCA_DRIVER_REGISTRY_15SP7=""
+INTERNAL_DOCA_DRIVER_REGISTRY_16=""
+INTERNAL_DOCA_DRIVER_REGISTRY_16_1=""
+
+# DOCA and OFED version specification (tags follow doca<ver>-<driver_ver>-<container_ver>-<kver>-<os>-<arch>)
 DOCA_VERSION="3.5.0"
 DOCA_OFED_VERSION="26.07-0.7.7.0"
 DOCA_CONTAINER_VER="0"
+# DOCA_VERSION_PREFIX="doca3.5.0-26.07-0.7.7.0-0"
+# DOCA_DRIVER_IMAGE="doca-driver"
+
+# Source repository when building on target (DOCA_USE_PREBUILT_CONTAINER="false" or BUILD_DOCA_DRIVER="true")
+BUILD_DOCA_DRIVER="false"
 DOCA_DRIVER_REPO="https://github.com/fcrozat/doca-driver-build.git"
 DOCA_DRIVER_BRANCH="SLES16"
-# DOCA_DRIVER_IMAGE="doca-driver"

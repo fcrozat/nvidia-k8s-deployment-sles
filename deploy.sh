@@ -159,6 +159,15 @@ USE_PREBUILT_CONTAINER="${USE_PREBUILT_CONTAINER:-${!use_prebuilt_var:-productio
 use_upstream_var="USE_UPSTREAM_GPU_OPERATOR_${TARGET_KEY}"
 USE_UPSTREAM_GPU_OPERATOR="${USE_UPSTREAM_GPU_OPERATOR:-${!use_upstream_var:-true}}"
 RKE2_NO_RPM="${RKE2_NO_RPM:-false}"
+# Optional RKE2 version pin, passed to get.rke2.io as INSTALL_RKE2_VERSION.
+# Workaround for update.rke2.io channel resolution failing: the installer's
+# curl does not fail on 404, so the version silently resolves to the literal
+# string "stable" and it builds a bogus repo URL like
+# .../rke2/stable/stable/slemicro/aarch64 (404 -> zypper "Repository type
+# can't be determined"). Set per target in config.sh, e.g.
+# RKE2_VERSION_launchpad=v1.37.3+rke2r1
+rke2_ver_var="RKE2_VERSION_${TARGET_KEY}"
+RKE2_VERSION="${RKE2_VERSION:-${!rke2_ver_var:-}}"
 KERNEL_MODULE_TYPE="${KERNEL_MODULE_TYPE:-auto}"
 use_precompiled_var="USE_PRECOMPILED_${TARGET_KEY}"
 USE_PRECOMPILED="${USE_PRECOMPILED:-${!use_precompiled_var:-false}}"
@@ -479,11 +488,14 @@ EOF
   echo "Checking rke2 status on remote host..."
   if ! "${REMOTE_SSH[@]}" "sudo systemctl is-active --quiet rke2-server"; then
     echo "rke2-server not found or not active on remote host. Installing rke2..."
+    if [ -n "$RKE2_VERSION" ]; then
+      echo "Pinning rke2 version: $RKE2_VERSION"
+    fi
     if [ "$RKE2_NO_RPM" == "true" ]; then
       echo "Installing rke2 without RPM (tarball method)..."
-      "${REMOTE_SSH[@]}" "curl -sfL https://get.rke2.io | sudo INSTALL_RKE2_METHOD=tar sh -"
+      "${REMOTE_SSH[@]}" "curl -sfL https://get.rke2.io | sudo INSTALL_RKE2_METHOD=tar ${RKE2_VERSION:+INSTALL_RKE2_VERSION=${RKE2_VERSION}} sh -"
     else
-      "${REMOTE_SSH[@]}" "curl -sfL https://get.rke2.io | sudo sh -"
+      "${REMOTE_SSH[@]}" "curl -sfL https://get.rke2.io | sudo ${RKE2_VERSION:+INSTALL_RKE2_VERSION=${RKE2_VERSION}} sh -"
     fi
     "${REMOTE_SSH[@]}" "sudo systemctl enable rke2-server.service && sudo systemctl start rke2-server.service"
     echo "rke2 installed and started. Waiting for it to be ready..."
@@ -876,6 +888,9 @@ spec:
     repository: ${EFFECTIVE_DOCA_REPOSITORY}
     version: ${DOCA_VERSION_PREFIX}
     forcePrecompiled: ${USE_PRECOMPILED_DOCA_DRIVER}
+    env:
+      - name: UNLOAD_STORAGE_MODULES
+        value: "true"
     startupProbe:
       initialDelaySeconds: 10
       periodSeconds: 20

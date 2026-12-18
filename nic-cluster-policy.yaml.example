@@ -27,6 +27,12 @@ spec:
     repository: nvcr.io/nvidia/mellanox
     version: doca3.5.0-26.07-0.7.7.0-0
     forcePrecompiled: false
+    # Allow the driver container to unload storage modules (nvme-rdma, ib_isert, ...)
+    # left over from a previous driver, otherwise restart fails with
+    # "storage modules are loaded ... UNLOAD_STORAGE_MODULES not set to true"
+    env:
+      - name: UNLOAD_STORAGE_MODULES
+        value: "true"
     startupProbe:
       initialDelaySeconds: 10
       periodSeconds: 20

@@ -960,8 +960,45 @@ mirror_doca_driver() {
     echo "Error: Failed to pull prebuilt DOCA driver image $src"
     exit 1
   fi
-  if ! podman save "$src" | "${REMOTE_SSH[@]}" \
-    "podman load && podman tag '$src' '$target' && podman push --tls-verify=false '$target'"; then
+  # Relay over a slow/lossy link: save + zstd-compress once (cached per image ID), upload with
+  # a resumable rsync (retried), then load/tag/push on the node. A streamed pipe can't resume.
+  local img_id cache_dir archive remote_dir remote_archive attempt
+  img_id=$(podman image inspect --format '{{.Id}}' "$src" | cut -c1-12)
+  cache_dir="${DOCA_TRANSFER_CACHE_DIR:-${TMPDIR:-/tmp}}"
+  archive="$cache_dir/doca-driver-${img_id}.tar.zst"
+  remote_dir="${DOCA_REMOTE_STAGING_DIR:-/var/tmp}"
+  remote_archive="$remote_dir/$(basename "$archive")"
+
+  if [ -s "$archive" ] && zstd -tq "$archive" 2>/dev/null; then
+    echo "Reusing cached compressed image archive $archive"
+  else
+    echo "Saving and compressing image to $archive..."
+    if ! podman save "$src" | zstd -T0 -19 --long=27 -q -f -o "$archive.part" || ! mv "$archive.part" "$archive"; then
+      echo "Error: Failed to save/compress $src"
+      rm -f "$archive.part"
+      exit 1
+    fi
+  fi
+  ls -lh "$archive" | awk '{print "Archive size: " $5}'
+
+  echo "Uploading archive to ${TARGET_HOST}:${remote_archive} (resumable)..."
+  local uploaded=false
+  for attempt in $(seq 1 "${DOCA_UPLOAD_RETRIES:-50}"); do
+    if rsync --partial --inplace --progress -e "ssh ${TARGET_USER:+-l $TARGET_USER} -o ServerAliveInterval=15 -o ServerAliveCountMax=4" \
+      "$archive" "${TARGET_HOST}:${remote_archive}"; then
+      uploaded=true
+      break
+    fi
+    echo "Upload attempt $attempt failed, resuming in 5s..."
+    sleep 5
+  done
+  if [ "$uploaded" != true ]; then
+    echo "Error: Failed to upload $archive to $TARGET_HOST"
+    exit 1
+  fi
+
+  if ! "${REMOTE_SSH[@]}" \
+    "zstd -dc --long=27 '$remote_archive' | podman load && podman tag '$src' '$target' && podman push --tls-verify=false '$target' && rm -f '$remote_archive'"; then
     echo "Error: Failed to mirror $src to $target"
     exit 1
   fi
